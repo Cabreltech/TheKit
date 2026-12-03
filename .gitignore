@@ -1,0 +1,15 @@
+# Runtime output & local backups
+Reports/
+Backups/
+*.html
+*.log
+*.dmp
+
+# Optional portable binaries (fetched via Get-Tools.ps1)
+Bin/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
