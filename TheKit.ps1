@@ -1,4 +1,4 @@
-﻿# TheKit - Portable Windows Diagnostic & Repair Toolkit
+# TheKit - Portable Windows Diagnostic & Repair Toolkit
 # Copyright (C) 2026 Cabrel (github.com/cabreltech/TheKit)
 # Licensed under the GNU General Public License v3.0 (see LICENSE)
 #Requires -Version 5.1
