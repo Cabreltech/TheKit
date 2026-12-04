@@ -1,4 +1,4 @@
-# TheKit - Portable Windows Diagnostic & Repair Toolkit
+﻿# TheKit - Portable Windows Diagnostic & Repair Toolkit
 # Copyright (C) 2026 Cabrel (github.com/cabreltech/TheKit)
 # Licensed under the GNU General Public License v3.0 (see LICENSE)
 #Requires -Version 5.1
@@ -15,9 +15,10 @@ $ErrorActionPreference = 'SilentlyContinue'
 $ToolkitRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $UsbRoot     = Split-Path -Parent $ToolkitRoot
 $BinRoot     = Join-Path $ToolkitRoot 'Bin'
-$ReportsDir  = Join-Path $ToolkitRoot 'Reports'
-$BackupsDir  = Join-Path $ToolkitRoot 'Backups'
-foreach ($d in @($ReportsDir, $BackupsDir)) {
+$ReportsDir    = Join-Path $ToolkitRoot 'Reports'
+$BackupsDir    = Join-Path $ToolkitRoot 'Backups'
+$QuarantineDir = Join-Path $ToolkitRoot 'Quarantine'
+foreach ($d in @($ReportsDir, $BackupsDir, $QuarantineDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -25,7 +26,7 @@ foreach ($d in @($ReportsDir, $BackupsDir)) {
 $env:PATH = "$BinRoot\platform-tools;$BinRoot\aria2;$BinRoot\7zip;$env:PATH"
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$ToolkitVersion = '2.0'
+$ToolkitVersion = '2.1'
 
 # Fast C# directory size scanner (skips junctions/reparse points to avoid loops)
 if (-not ([System.Management.Automation.PSTypeName]'ToolkitDiskScan').Type) {
@@ -1289,6 +1290,620 @@ function Run-ExportHtmlReport {
 }
 
 # ==============================================================================
+# [V] VIRUS, MALWARE, PUA & MEMORY-HOG SCANNER
+# ==============================================================================
+function Get-ThreatBehavior([string]$ThreatName, [string]$Category) {
+    $n = ($ThreatName + ' ' + $Category).ToLowerInvariant()
+    if ($n -match 'ransom|cryptolock|wannacry|lockbit') {
+        return @{
+            Impact = 'Encrypts personal files and demands ransom; can spread across drives/shares.'
+            Action = 'QUARANTINE or DELETE immediately and disconnect from network.'
+        }
+    }
+    if ($n -match 'trojanspy|stealer|keylog|infostealer|redline|raccoon|lumma|vidar') {
+        return @{
+            Impact = 'Silently captures keystrokes, browser passwords, cookies, and crypto wallets.'
+            Action = 'DELETE immediately and change saved passwords afterward.'
+        }
+    }
+    if ($n -match 'trojandownloader|trojandropper|dropper') {
+        return @{
+            Impact = 'Hidden loader that downloads and installs additional malware in the background.'
+            Action = 'QUARANTINE or DELETE and re-scan after reboot.'
+        }
+    }
+    if ($n -match 'backdoor|rat|remoteaccess|njrat|asyncrat|cobalt|meterpreter') {
+        return @{
+            Impact = 'Gives an attacker remote shell/screen control over this machine.'
+            Action = 'KILL process + DELETE immediately.'
+        }
+    }
+    if ($n -match 'coinminer|miner|xmrig|cryptominer') {
+        return @{
+            Impact = 'Hijacks CPU/GPU and RAM to mine cryptocurrency, causing severe lag and overheating.'
+            Action = 'KILL process + DELETE immediately.'
+        }
+    }
+    if ($n -match 'rootkit|bootkit') {
+        return @{
+            Impact = 'Hides malicious processes/files deep inside Windows to evade detection.'
+            Action = 'QUARANTINE + run Windows Defender Offline scan.'
+        }
+    }
+    if ($n -match 'worm') {
+        return @{
+            Impact = 'Self-replicates across USB drives and local network shares, slowing the system.'
+            Action = 'DELETE immediately and scan connected USB drives.'
+        }
+    }
+    if ($n -match 'adware|browsermodifier|hijack|toolbar|conduit|wavebrowser|onelaunch') {
+        return @{
+            Impact = 'Injects unwanted ads, redirects searches, tracks browsing, and consumes RAM.'
+            Action = 'QUARANTINE or DELETE to restore browser speed.'
+        }
+    }
+    if ($n -match 'pua|pup|potentially unwanted|unwanted|driverbooster|segurazo|bytefence|ravendpoint|bundl') {
+        return @{
+            Impact = 'Potentially Unwanted Program (PUP): runs background services/popups that slow down Windows.'
+            Action = 'QUARANTINE or UNINSTALL to reclaim RAM and CPU.'
+        }
+    }
+    if ($n -match 'hacktool|kms|crack|keygen|patcher|activator') {
+        return @{
+            Impact = 'Unlicensed activator/crack tool; often bundled with hidden trojans or disables Defender.'
+            Action = 'QUARANTINE unless you explicitly trust this file.'
+        }
+    }
+    if ($n -match 'trojan') {
+        return @{
+            Impact = 'Disguised malicious program that steals data, alters system settings, or opens backdoors.'
+            Action = 'QUARANTINE or DELETE immediately.'
+        }
+    }
+    if ($n -match 'virus') {
+        return @{
+            Impact = 'Infects legitimate executables/files, corrupting software and degrading stability.'
+            Action = 'QUARANTINE or DELETE immediately.'
+        }
+    }
+    if ($n -match 'double-ext|decoy') {
+        return @{
+            Impact = 'Uses a fake document/image extension (e.g. .pdf.exe) to trick users into running malware.'
+            Action = 'QUARANTINE or DELETE immediately.'
+        }
+    }
+    if ($n -match 'persistence|startup|scheduled') {
+        return @{
+            Impact = 'Auto-launches a suspicious script/binary on every boot from a temp/user folder.'
+            Action = 'QUARANTINE file and remove startup entry.'
+        }
+    }
+    if ($n -match 'script|temp-exec|unsigned') {
+        return @{
+            Impact = 'Unsigned executable or script sitting in a high-risk temp/drop folder; common malware vector.'
+            Action = 'QUARANTINE if unrecognized, or inspect before deleting.'
+        }
+    }
+    return @{
+        Impact = 'Suspicious or potentially harmful file that may compromise security or slow down the PC.'
+        Action = 'QUARANTINE first (safe reversible vault) or DELETE.'
+    }
+}
+
+function Invoke-TheKitQuarantine([string]$FilePath, [string]$ThreatName, [string]$Reason) {
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        Write-Host "  File no longer exists on disk: $FilePath" -ForegroundColor DarkGray
+        return $false
+    }
+    try {
+        # Stop any running process holding this executable
+        $normTarget = [System.IO.Path]::GetFullPath($FilePath).ToLowerInvariant()
+        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                if ($_.Path -and ([System.IO.Path]::GetFullPath($_.Path).ToLowerInvariant() -eq $normTarget)) {
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+
+        $stamp    = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $baseName = Split-Path -Leaf $FilePath
+        $qName    = "${stamp}_${baseName}.quarantined"
+        $qPath    = Join-Path $QuarantineDir $qName
+
+        Move-Item -LiteralPath $FilePath -Destination $qPath -Force -ErrorAction Stop
+
+        # Update manifest.json
+        $manifestPath = Join-Path $QuarantineDir 'manifest.json'
+        $items = @()
+        if (Test-Path $manifestPath) {
+            try {
+                $raw = Get-Content -Path $manifestPath -Raw
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $parsed = $raw | ConvertFrom-Json
+                    if ($parsed -is [System.Array]) { $items = @($parsed) } else { $items = @($parsed) }
+                }
+            } catch {}
+        }
+        $items += [PSCustomObject]@{
+            QuarantineFile = $qName
+            OriginalPath   = $FilePath
+            ThreatName     = $ThreatName
+            Reason         = $Reason
+            Timestamp      = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        }
+        $items | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+        Write-Host "  [QUARANTINED] $baseName -> $qPath" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "  [FAILED] Could not quarantine $FilePath : $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Invoke-TheKitDeleteThreat([string]$FilePath) {
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        Write-Host "  File already removed: $FilePath" -ForegroundColor DarkGray
+        return $false
+    }
+    try {
+        $normTarget = [System.IO.Path]::GetFullPath($FilePath).ToLowerInvariant()
+        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                if ($_.Path -and ([System.IO.Path]::GetFullPath($_.Path).ToLowerInvariant() -eq $normTarget)) {
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+        Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+        Write-Host "  [DELETED] $FilePath" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "  [FAILED] Could not delete $FilePath : $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Run-ThreatScanEngine([string]$ScanMode, [string]$CustomPath) {
+    Clear-Host
+    Write-Section "VIRUS, MALWARE & RESOURCE-HOG SCAN ($ScanMode)"
+    $findings = New-Object System.Collections.Generic.List[object]
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    # 1. Windows Defender Scan + Threat History
+    Write-Host "  [1/4] Checking Windows Defender engine & threat detections..." -ForegroundColor Cyan
+    $hasDefender = [bool](Get-Command Start-MpScan -ErrorAction SilentlyContinue)
+    if ($hasDefender) {
+        try {
+            $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
+            if ($mpStatus -and $mpStatus.AMServiceEnabled) {
+                if ($ScanMode -eq 'QUICK') {
+                    Write-Host "        Running Windows Defender Quick Scan (please wait)..." -ForegroundColor DarkGray
+                    Start-MpScan -ScanType QuickScan -ErrorAction SilentlyContinue
+                } elseif ($ScanMode -eq 'FULL') {
+                    Write-Host "        Running Windows Defender Full Scan (this may take several minutes)..." -ForegroundColor DarkGray
+                    Start-MpScan -ScanType FullScan -ErrorAction SilentlyContinue
+                } elseif ($ScanMode -eq 'CUSTOM' -and (Test-Path $CustomPath)) {
+                    Write-Host "        Running Windows Defender Custom Scan on $CustomPath ..." -ForegroundColor DarkGray
+                    Start-MpScan -ScanType CustomScan -ScanPath $CustomPath -ErrorAction SilentlyContinue
+                }
+            } else {
+                Write-Host "        Windows Defender service is disabled; relying on Heuristic + PUA + Process engines." -ForegroundColor Yellow
+            }
+
+            $catalog = @{}
+            foreach ($t in @(Get-MpThreat -ErrorAction SilentlyContinue)) {
+                $catalog[$t.ThreatID] = $t.ThreatName
+            }
+            $detections = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 40)
+            foreach ($d in $detections) {
+                $tName = if ($catalog.ContainsKey($d.ThreatID)) { $catalog[$d.ThreatID] } else { "DefenderThreat_$($d.ThreatID)" }
+                $resList = @($d.Resources)
+                if ($resList.Count -eq 0) { $resList = @('(no file path reported)') }
+                foreach ($res in $resList) {
+                    $cleanPath = ($res -replace '^[a-zA-Z]+:_', '')
+                    $key = "DEF|$tName|$cleanPath"
+                    if ($seenPaths.Add($key)) {
+                        $beh = Get-ThreatBehavior -ThreatName $tName -Category 'Defender'
+                        $existsOnDisk = ($cleanPath -match '^[A-Za-z]:\\') -and (Test-Path -LiteralPath $cleanPath -PathType Leaf)
+                        $findings.Add([PSCustomObject]@{
+                            Source   = 'Defender'
+                            Category = 'Malware/Virus'
+                            Name     = $tName
+                            Path     = $cleanPath
+                            OnDisk   = $existsOnDisk
+                            Impact   = $beh.Impact
+                            Action   = $beh.Action
+                            RegHive  = $null
+                            RegName  = $null
+                        })
+                    }
+                }
+            }
+        } catch {
+            Write-Host "        Defender scan skipped: $($_.Exception.Message)" -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Host "        Defender cmdlets unavailable; running Heuristic + PUA + Memory engines." -ForegroundColor Yellow
+    }
+
+    # 2. Heuristic & PUA / Unwanted File Scanner
+    Write-Host "  [2/4] Scanning high-risk folders for trojans, double-extensions & PUA..." -ForegroundColor Cyan
+    $scanDirs = if ($ScanMode -eq 'CUSTOM' -and (Test-Path $CustomPath)) {
+        @($CustomPath)
+    } else {
+        @(
+            $env:TEMP,
+            "$env:LOCALAPPDATA\Temp",
+            $env:APPDATA,
+            "$env:USERPROFILE\Downloads",
+            'C:\Users\Public'
+        ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    }
+
+    $puaRegex    = '(xmrig|coinminer|cryptominer|segurazo|bytefence|driverbooster|ravendpoint|onelaunch|wavebrowser|conduit|asktoolbar|kmspico|autokms|bonzi|adware|trojan|keylog|stealer)'
+    $decoyRegex  = '\.(pdf|doc|docx|xls|xlsx|jpg|jpeg|png|mp3|mp4|txt|zip)\.(exe|scr|bat|vbs|vbe|js|jse|ps1|hta|pif|com)$'
+    $scriptExts  = @('.vbs', '.vbe', '.jse', '.hta', '.scr', '.pif', '.com')
+
+    foreach ($dir in $scanDirs) {
+        $depthFiles = @(Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue)
+        if ($ScanMode -eq 'CUSTOM') {
+            $depthFiles = @(Get-ChildItem -Path $dir -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 2000)
+        }
+        foreach ($f in $depthFiles) {
+            if ($f.FullName.StartsWith($ToolkitRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $reason = $null
+            $cat    = $null
+            if ($f.Name -match $decoyRegex) {
+                $cat    = 'Double-Ext Decoy'
+                $reason = "Fake extension decoy ($($f.Name))"
+            } elseif ($f.Name -match $puaRegex) {
+                $cat    = 'PUA / Malware Match'
+                $reason = "Matches known PUA/miner/adware signature ($($f.Name))"
+            } elseif ($dir -match 'Temp|Public' -and ($scriptExts -contains $f.Extension.ToLowerInvariant())) {
+                $cat    = 'Suspicious Script'
+                $reason = "Executable script in Temp/Public drop folder ($($f.Name))"
+            } elseif ($dir -match 'Temp|Public' -and $f.Extension.ToLowerInvariant() -eq '.exe') {
+                $sig = Get-AuthenticodeSignature -FilePath $f.FullName -ErrorAction SilentlyContinue
+                if (-not $sig -or $sig.Status -ne 'Valid') {
+                    $cat    = 'Unsigned Temp EXE'
+                    $reason = "Unsigned executable in Temp/Public folder ($($f.Name))"
+                }
+            }
+
+            if ($reason -and $seenPaths.Add($f.FullName)) {
+                $beh = Get-ThreatBehavior -ThreatName $f.Name -Category $cat
+                $findings.Add([PSCustomObject]@{
+                    Source   = 'Heuristic'
+                    Category = $cat
+                    Name     = $f.Name
+                    Path     = $f.FullName
+                    OnDisk   = $true
+                    Impact   = $beh.Impact
+                    Action   = $beh.Action
+                    RegHive  = $null
+                    RegName  = $null
+                })
+            }
+        }
+    }
+
+    # 3. Suspicious Startup Persistence Scanner
+    Write-Host "  [3/4] Auditing startup persistence for hidden scripts/loaders..." -ForegroundColor Cyan
+    $susStartupRegex = '(\\temp\\|\\appdata\\roaming\\[^\\]+\.(exe|vbs|bat|js|ps1)|\\users\\public\\|powershell.*(-enc|-encodedcommand|-w\s+hidden|-windowstyle\s+hidden)|mshta\.exe|wscript\.exe|cscript\.exe)'
+    foreach ($rk in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    )) {
+        if (Test-Path $rk) {
+            $props = Get-ItemProperty $rk -ErrorAction SilentlyContinue
+            foreach ($p in ($props.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' })) {
+                $val = [string]$p.Value
+                if ($val -match $susStartupRegex) {
+                    $exePath = $val.Trim()
+                    if ($exePath -match '^"([^"]+)"') { $exePath = $Matches[1] }
+                    elseif ($exePath -match '^(\S+)') { $exePath = $Matches[1] }
+                    $key = "RUN|$rk|$($p.Name)"
+                    if ($seenPaths.Add($key)) {
+                        $beh = Get-ThreatBehavior -ThreatName $p.Name -Category 'Persistence'
+                        $findings.Add([PSCustomObject]@{
+                            Source   = 'Startup'
+                            Category = 'Suspicious Persistence'
+                            Name     = "Startup: $($p.Name)"
+                            Path     = $exePath
+                            OnDisk   = (Test-Path -LiteralPath $exePath -PathType Leaf)
+                            Impact   = $beh.Impact
+                            Action   = $beh.Action
+                            RegHive  = $rk
+                            RegName  = $p.Name
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    # 4. High-Memory & Suspicious Running Processes Scanner
+    Write-Host "  [4/4] Inspecting running processes for memory hogs & unsigned/suspicious binaries..." -ForegroundColor Cyan
+    $memProcs = New-Object System.Collections.Generic.List[object]
+    $allProcs = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending)
+    foreach ($pr in $allProcs) {
+        $ramMB = [math]::Round($pr.WorkingSet64 / 1MB, 1)
+        $cpuS  = if ($pr.CPU) { [math]::Round($pr.CPU, 1) } else { 0 }
+        $pPath = ''
+        try { $pPath = $pr.Path } catch {}
+        $isHighRam = ($ramMB -ge 150)
+        $isSusPath = ($pPath -match '\\Temp\\|\\Users\\Public\\|\\AppData\\Roaming\\[^\\]+\.exe$')
+        $isSusName = ($pr.ProcessName -match $puaRegex)
+
+        if ($isHighRam -or $isSusPath -or $isSusName) {
+            $sigStatus = 'System/Protected'
+            if ($pPath -and (Test-Path -LiteralPath $pPath -PathType Leaf)) {
+                $s = Get-AuthenticodeSignature -FilePath $pPath -ErrorAction SilentlyContinue
+                $sigStatus = if ($s -and $s.Status -eq 'Valid') { 'Signed' } else { 'UNSIGNED' }
+            }
+            $flag = 'Memory Hog'
+            $note = "Consuming $ramMB MB RAM"
+            if ($isSusName) {
+                $flag = 'THREAT/MINER'
+                $note = 'Matches crypto-miner/PUA name; kill and quarantine immediately.'
+            } elseif ($isSusPath -and $sigStatus -eq 'UNSIGNED') {
+                $flag = 'SUSPICIOUS'
+                $note = 'Unsigned process running from Temp/Public/Roaming folder.'
+            } elseif ($sigStatus -eq 'UNSIGNED' -and $isHighRam) {
+                $flag = 'CHECK (Unsigned)'
+                $note = "Unsigned app using $ramMB MB RAM; verify you recognize it."
+            }
+            $memProcs.Add([PSCustomObject]@{
+                PID     = $pr.Id
+                Process = $pr.ProcessName
+                RAM_MB  = $ramMB
+                CPU_Sec = $cpuS
+                Sig     = $sigStatus
+                Flag    = $flag
+                Path    = if ($pPath) { $pPath } else { '(protected/system)' }
+                Note    = $note
+            })
+        }
+    }
+
+    # ==================== DISPLAY RESULTS ====================
+    Clear-Host
+    Write-Section "THREAT SCAN RESULTS ($ScanMode)"
+
+    if ($findings.Count -eq 0) {
+        Write-Host "  [CLEAN] No active viruses, trojans, PUA files, or suspicious startup loaders detected." -ForegroundColor Green
+    } else {
+        Write-Host "  Found $($findings.Count) potential threat(s) / unwanted item(s):" -ForegroundColor Red
+        for ($i = 0; $i -lt $findings.Count; $i++) {
+            $item = $findings[$i]
+            $num  = $i + 1
+            $diskTag = if ($item.OnDisk) { 'ON DISK' } else { 'HISTORY/CLEANED' }
+            $c = if ($item.OnDisk) { 'Red' } else { 'Yellow' }
+            Write-Host ""
+            Write-Host ("  [{0}] {1}  ({2} | {3} | {4})" -f $num, $item.Name, $item.Category, $item.Source, $diskTag) -ForegroundColor $c
+            Write-Host ("      Path   : {0}" -f $item.Path) -ForegroundColor Gray
+            Write-Host ("      Impact : {0}" -f $item.Impact) -ForegroundColor White
+            Write-Host ("      Action : {0}" -f $item.Action) -ForegroundColor Yellow
+        }
+    }
+
+    Write-Section "MEMORY-RESOURCE CONSUMERS & SUSPICIOUS PROCESSES"
+    if ($memProcs.Count -eq 0) {
+        Write-Host "  No processes above 150 MB RAM or running from suspicious folders." -ForegroundColor Green
+    } else {
+        $topMem = $memProcs | Sort-Object @{E={ if ($_.Flag -match 'THREAT|SUSPICIOUS') {0} else {1} }}, @{E={$_.RAM_MB}; Descending=$true} | Select-Object -First 20
+        $topMem | Select-Object PID, Process, RAM_MB, CPU_Sec, Sig, Flag | Format-Table -AutoSize
+        $susRunning = @($topMem | Where-Object { $_.Flag -match 'THREAT|SUSPICIOUS|CHECK' })
+        if ($susRunning.Count -gt 0) {
+            Write-Host "  Flagged Processes Detail:" -ForegroundColor Yellow
+            foreach ($sp in $susRunning) {
+                Write-Host ("    PID {0} ({1}) [{2}] - {3}" -f $sp.PID, $sp.Process, $sp.Flag, $sp.Note) -ForegroundColor Red
+                Write-Host ("      Path: {0}" -f $sp.Path) -ForegroundColor DarkGray
+            }
+        }
+    }
+
+    # ==================== INTERACTIVE REMEDIATION ====================
+    while ($true) {
+        Write-Host "`n  ACTIONS:" -ForegroundColor Cyan
+        Write-Host "   Q <num> / Q ALL   Quarantine threat (safe reversible vault)"
+        Write-Host "   D <num> / D ALL   Permanently delete threat"
+        Write-Host "   K <pid>           Kill a memory-hog / suspicious process by PID"
+        Write-Host "   R                 Save scan report to Reports folder"
+        Write-Host "   B                 Back to Scanner Menu" -ForegroundColor DarkGray
+        $act = (Read-Host "`n  >").Trim()
+        if ([string]::IsNullOrWhiteSpace($act) -or $act -match '^[Bb]$') { return }
+
+        if ($act -match '^[Qq]\s+ALL$') {
+            foreach ($item in $findings) {
+                if ($item.OnDisk) { Invoke-TheKitQuarantine -FilePath $item.Path -ThreatName $item.Name -Reason $item.Impact | Out-Null }
+                if ($item.RegHive -and $item.RegName) {
+                    Remove-ItemProperty -Path $item.RegHive -Name $item.RegName -Force -ErrorAction SilentlyContinue
+                    Write-Host "  [REMOVED STARTUP] $($item.RegName)" -ForegroundColor Green
+                }
+            }
+        } elseif ($act -match '^[Qq]\s+(\d+)$') {
+            $idx = [int]$Matches[1] - 1
+            if ($idx -ge 0 -and $idx -lt $findings.Count) {
+                $item = $findings[$idx]
+                if ($item.OnDisk) { Invoke-TheKitQuarantine -FilePath $item.Path -ThreatName $item.Name -Reason $item.Impact | Out-Null }
+                else { Write-Host "  Item is history-only (file not on disk)." -ForegroundColor DarkGray }
+                if ($item.RegHive -and $item.RegName) {
+                    Remove-ItemProperty -Path $item.RegHive -Name $item.RegName -Force -ErrorAction SilentlyContinue
+                    Write-Host "  [REMOVED STARTUP] $($item.RegName)" -ForegroundColor Green
+                }
+            }
+        } elseif ($act -match '^[Dd]\s+ALL$') {
+            if ((Read-Host "  Permanently delete ALL detected on-disk threats? (Y/N)") -match '^[Yy]') {
+                foreach ($item in $findings) {
+                    if ($item.OnDisk) { Invoke-TheKitDeleteThreat -FilePath $item.Path | Out-Null }
+                    if ($item.RegHive -and $item.RegName) {
+                        Remove-ItemProperty -Path $item.RegHive -Name $item.RegName -Force -ErrorAction SilentlyContinue
+                        Write-Host "  [REMOVED STARTUP] $($item.RegName)" -ForegroundColor Green
+                    }
+                }
+                if ($hasDefender -and $IsAdmin) { Remove-MpThreat -ErrorAction SilentlyContinue }
+            }
+        } elseif ($act -match '^[Dd]\s+(\d+)$') {
+            $idx = [int]$Matches[1] - 1
+            if ($idx -ge 0 -and $idx -lt $findings.Count) {
+                $item = $findings[$idx]
+                if ((Read-Host "  Permanently delete '$($item.Name)'? (Y/N)") -match '^[Yy]') {
+                    if ($item.OnDisk) { Invoke-TheKitDeleteThreat -FilePath $item.Path | Out-Null }
+                    if ($item.RegHive -and $item.RegName) {
+                        Remove-ItemProperty -Path $item.RegHive -Name $item.RegName -Force -ErrorAction SilentlyContinue
+                        Write-Host "  [REMOVED STARTUP] $($item.RegName)" -ForegroundColor Green
+                    }
+                }
+            }
+        } elseif ($act -match '^[Kk]\s+(\d+)$') {
+            $targetPid = [int]$Matches[1]
+            $procObj = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($procObj) {
+                $pName = $procObj.ProcessName
+                $pFile = ''
+                try { $pFile = $procObj.Path } catch {}
+                Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+                Write-Host "  [KILLED] PID $targetPid ($pName)" -ForegroundColor Yellow
+                if ($pFile -and (Test-Path -LiteralPath $pFile -PathType Leaf)) {
+                    if ((Read-Host "  Also quarantine executable '$pFile'? (Y/N)") -match '^[Yy]') {
+                        Invoke-TheKitQuarantine -FilePath $pFile -ThreatName "Process:$pName" -Reason "Killed memory/suspicious process" | Out-Null
+                    }
+                }
+            } else {
+                Write-Host "  PID $targetPid not found." -ForegroundColor Red
+            }
+        } elseif ($act -match '^[Rr]$') {
+            $rPath = Join-Path $ReportsDir ("ThreatScan_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+            $lines = @()
+            $lines += "TheKit v$ToolkitVersion - Virus, Malware & Memory-Hog Scan Report"
+            $lines += "Host: $env:COMPUTERNAME | Mode: $ScanMode | Date: $(Get-Date)"
+            $lines += ("=" * 72)
+            $lines += ""
+            $lines += "DETECTED THREATS / PUA ($($findings.Count)):"
+            foreach ($item in $findings) {
+                $lines += "  - [$($item.Category)] $($item.Name) ($($item.Source))"
+                $lines += "    Path  : $($item.Path)"
+                $lines += "    Impact: $($item.Impact)"
+                $lines += "    Action: $($item.Action)"
+            }
+            $lines += ""
+            $lines += "HIGH-MEMORY & SUSPICIOUS PROCESSES ($($memProcs.Count)):"
+            foreach ($mp in $memProcs) {
+                $lines += ("  - PID {0,-6} {1,-24} {2,7} MB | {3,-10} | {4} | {5}" -f $mp.PID, $mp.Process, $mp.RAM_MB, $mp.Sig, $mp.Flag, $mp.Path)
+            }
+            $lines | Set-Content -Path $rPath -Encoding UTF8
+            Write-Host "  Saved scan report: $rPath" -ForegroundColor Green
+        }
+    }
+}
+
+function Run-QuarantineManager {
+    while ($true) {
+        Clear-Host
+        Write-Section "THEKIT QUARANTINE VAULT ($QuarantineDir)"
+        $manifestPath = Join-Path $QuarantineDir 'manifest.json'
+        $items = @()
+        if (Test-Path $manifestPath) {
+            try {
+                $raw = Get-Content -Path $manifestPath -Raw
+                if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                    $parsed = $raw | ConvertFrom-Json
+                    if ($parsed -is [System.Array]) { $items = @($parsed) } else { $items = @($parsed) }
+                }
+            } catch {}
+        }
+
+        if ($items.Count -eq 0) {
+            Write-Host "  Quarantine vault is empty." -ForegroundColor Green
+            Pause-Key
+            return
+        }
+
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $q = $items[$i]
+            Write-Host ("  [{0}] {1}  ({2})" -f ($i + 1), $q.ThreatName, $q.Timestamp) -ForegroundColor Yellow
+            Write-Host ("      Original: {0}" -f $q.OriginalPath) -ForegroundColor Gray
+            Write-Host ("      Vault   : {0}" -f $q.QuarantineFile) -ForegroundColor DarkGray
+        }
+
+        Write-Host "`n  R <num>  Restore file to original path"
+        Write-Host "  D <num>  Permanently delete from vault"
+        Write-Host "  P        Purge entire quarantine vault"
+        Write-Host "  B        Back" -ForegroundColor DarkGray
+        $c = (Read-Host "`n  >").Trim()
+        if ([string]::IsNullOrWhiteSpace($c) -or $c -match '^[Bb]$') { return }
+
+        if ($c -match '^[Rr]\s+(\d+)$') {
+            $idx = [int]$Matches[1] - 1
+            if ($idx -ge 0 -and $idx -lt $items.Count) {
+                $q = $items[$idx]
+                $src = Join-Path $QuarantineDir $q.QuarantineFile
+                if (Test-Path -LiteralPath $src) {
+                    $parent = Split-Path -Parent $q.OriginalPath
+                    if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+                    Move-Item -LiteralPath $src -Destination $q.OriginalPath -Force -ErrorAction SilentlyContinue
+                    Write-Host "  Restored to $($q.OriginalPath)" -ForegroundColor Green
+                }
+                $items = @($items | Where-Object { $_.QuarantineFile -ne $q.QuarantineFile })
+                if ($items.Count -gt 0) { $items | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8 }
+                else { Remove-Item -Force -ErrorAction SilentlyContinue $manifestPath }
+                Pause-Key
+            }
+        } elseif ($c -match '^[Dd]\s+(\d+)$') {
+            $idx = [int]$Matches[1] - 1
+            if ($idx -ge 0 -and $idx -lt $items.Count) {
+                $q = $items[$idx]
+                Remove-Item -LiteralPath (Join-Path $QuarantineDir $q.QuarantineFile) -Force -ErrorAction SilentlyContinue
+                $items = @($items | Where-Object { $_.QuarantineFile -ne $q.QuarantineFile })
+                if ($items.Count -gt 0) { $items | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8 }
+                else { Remove-Item -Force -ErrorAction SilentlyContinue $manifestPath }
+                Write-Host "  Permanently deleted $($q.QuarantineFile)" -ForegroundColor Green
+                Pause-Key
+            }
+        } elseif ($c -match '^[Pp]$') {
+            if ((Read-Host "  Permanently delete ALL quarantined files? (Y/N)") -match '^[Yy]') {
+                Get-ChildItem -Path $QuarantineDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                Write-Host "  Quarantine vault purged." -ForegroundColor Green
+                Pause-Key
+            }
+        }
+    }
+}
+
+function Run-VirusMalwareScanner {
+    while ($true) {
+        Clear-Host
+        Write-Section "VIRUS, MALWARE & MEMORY-HOG SCANNER"
+        Write-Host "  1  Quick Threat Scan (Defender + Trojans/PUA + Startup + Memory Hogs)"
+        Write-Host "  2  Full Deep Scan    (Full Defender + Heuristics + Memory Hogs)"
+        Write-Host "  3  Custom Folder / Drive Scan"
+        Write-Host "  4  Manage Quarantine Vault (Restore / Delete)"
+        Write-Host "  B  Back" -ForegroundColor DarkGray
+        $c = Read-Host "`n  >"
+
+        switch ($c.ToUpper()) {
+            '1' { Run-ThreatScanEngine -ScanMode 'QUICK' -CustomPath '' }
+            '2' { Run-ThreatScanEngine -ScanMode 'FULL' -CustomPath '' }
+            '3' {
+                $p = (Read-Host "  Enter folder or drive path to scan (e.g. C:\Users\Public or E:\)").Trim('"')
+                if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path $p)) {
+                    Run-ThreatScanEngine -ScanMode 'CUSTOM' -CustomPath $p
+                } else {
+                    Write-Host "  Path not found: $p" -ForegroundColor Red
+                    Pause-Key
+                }
+            }
+            '4' { Run-QuarantineManager }
+            'B' { return }
+        }
+    }
+}
+
+# ==============================================================================
 # MAIN MENU
 # ==============================================================================
 while ($true) {
@@ -1309,8 +1924,9 @@ while ($true) {
     Write-Host "   3  Space Hunter (Junk & Large)        7  Windows Repair & Drivers"
     Write-Host "   4  Crash & Disk Logs                  8  USB & Android (ADB)"
     Write-Host ""
-    Write-Host "  OUTPUT" -ForegroundColor Cyan
-    Write-Host "   9  Save HTML Report                   T  Open Shell (adb/7z)"
+    Write-Host "  OUTPUT & SECURITY" -ForegroundColor Cyan
+    Write-Host "   9  Save HTML Report                   V  Virus & Malware Scanner"
+    Write-Host "   T  Open Shell (adb/7z)"
     Write-Host ""
     Write-Host "  ------------------------------------------------------------------" -ForegroundColor DarkGray
     if (-not $IsAdmin) {
@@ -1331,6 +1947,7 @@ while ($true) {
         '7' { Run-RepairAndBackup }
         '8' { Run-MobileUsbToolbox }
         '9' { Run-ExportHtmlReport }
+        'V' { Run-VirusMalwareScanner }
         'T' {
             Start-Process powershell.exe -ArgumentList "-NoExit -NoProfile -Command `"Set-Location '$ToolkitRoot'; `$env:PATH='$BinRoot\platform-tools;$BinRoot\aria2;$BinRoot\7zip;' + `$env:PATH; Write-Host 'Portable Tech Shell Ready (adb, fastboot, 7z, aria2c)' -ForegroundColor Cyan`""
         }

@@ -14,6 +14,7 @@ A portable, zero-install Windows diagnostic, slowness-fix, and disk-rescue toolk
 - **Startup & Processes** — Top RAM/CPU processes with kill option, registry startup viewer/remover (auto-backs up removed entries), and installed apps search.
 - **Windows Repair & Drivers** — `DISM RestoreHealth` + `SFC /scannow`, 3rd-party driver export to USB, `chkdsk` scheduling, WinSxS cleanup, and System Restore Point creation.
 - **USB & Android (ADB / Fastboot)** — Scans USB/mobile devices, pulls Android device info/battery/storage, reboots to recovery/bootloader/fastbootd, installs APKs, and dumps `logcat`.
+- **Virus, Malware & Memory-Hog Scanner (`V`)** — Runs Windows Defender Quick/Full/Custom scans alongside a heuristic trojan/PUA/double-extension & startup persistence scanner, explains in plain English what each detected threat does to the PC, flags high-RAM and unsigned/suspicious running processes (with 1-click kill), and lets you **Quarantine** (reversible safe vault with restore/purge) or **Delete** threats and export a text report.
 - **Standalone HTML Report** — Exports a self-contained dark-mode HTML diagnostic report into `Reports/`.
 
 ## Quick Start
