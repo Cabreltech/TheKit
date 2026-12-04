@@ -876,8 +876,32 @@ function Run-NetworkSuite {
                 Clear-Host
                 Write-Section "CURRENT WI-FI INTERFACE"
                 netsh wlan show interfaces
-                Write-Section "SAVED WI-FI PROFILES"
-                netsh wlan show profiles
+                Write-Section "SAVED WI-FI PROFILES & PASSWORDS"
+                $rawProfiles = netsh wlan show profiles 2>$null
+                $names = @()
+                foreach ($line in $rawProfiles) {
+                    if ($line -match ':\s+(.+)$') {
+                        $val = $matches[1].Trim()
+                        if ($val -and $line -match '(?i)(All User Profile|Profil Tous les utilisateurs|User Profile)') {
+                            $names += $val
+                        }
+                    }
+                }
+                if ($names.Count -gt 0) {
+                    $rows = foreach ($n in ($names | Sort-Object -Unique)) {
+                        $detail = netsh wlan show profile name="$n" key=clear 2>$null
+                        $auth = 'Unknown'
+                        $pass = '(Open / None)'
+                        foreach ($dl in $detail) {
+                            if ($dl -match '(?i)(Authentication|Authentification)\s*:\s*(.+)$') { $auth = $matches[2].Trim() }
+                            if ($dl -match '(?i)(Key Content|Contenu de la cl)\S*\s*:\s*(.+)$') { $pass = $matches[2].Trim() }
+                        }
+                        [PSCustomObject]@{ SSID = $n; Security = $auth; Password = $pass }
+                    }
+                    $rows | Format-Table -AutoSize
+                } else {
+                    Write-Host "  No saved Wi-Fi profiles found." -ForegroundColor DarkGray
+                }
                 Pause-Key
             }
             '4' {
